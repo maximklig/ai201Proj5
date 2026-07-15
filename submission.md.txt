@@ -1,0 +1,217 @@
+###Codebase Map
+
+##AI USAGE
+
+1) I used claude to help compare my layout codebase interpretation to theirs which aided in teaching me the protocol and proper syntax for data flow and such.
+
+2) I used claude, after finding the bugs and the fixes I would implement, to then implement those specific bugs. I then used claude to help create feed_test to test
+bug #3. 
+
+##Models.py :
+-SQLAlchemy models: User, Tag, Song, ListeningEvent, Rating, Playlist, Notification,
+plus 3 association tables (friendship, song_tags, playlist_entries).
+-playlist_entries carries extra columns (position, added_by, added_at) because "song is in playlist" needs
+relationship-level facts, not just a link.
+-rating has a UniqueConstraint(user_id, song_id) - one rating per user per song (state). 
+ListeningEvent has no such constraint - many events per user per song allowed (append-only log).
+Notification stores pre-written body text + a type string rather than FKs to the causing row - trades queryability
+for durability (notification still makes sense if the source row is deleted later).
+	
+
+##app.py : 
+- 'app.py' - Flask application file, its function is to create the app, load config, wire up the DB, and 
+registars all blueprints inside create_app()
+
+##seed_data.py : 
+- 'seed_data.py' purpose is to populate test data. (Holds no app logic).
+
+## Data flow: rating a song → notification (traces Issue #4)
+
+1. `POST /songs/<song_id>/rate` hits `rate()` in `routes/songs.py`.
+   Pulls `user_id` and `score` from the JSON body, validates both are present.
+2. Calls `rate_song(user_id, song_id, score)` in `services/notification_service.py`.
+3. `rate_song()` validates score is 1-5, looks up the Song and User, checks for
+   an existing Rating (enforced unique by DB constraint: one rating per user
+   per song), updates or creates the Rating row, commits.
+4. BUG (Issue #4): rate_song() never calls create_notification(). Compare to
+   add_to_playlist() in the same file, which DOES call create_notification()
+   after adding a song, guarded by `if song.shared_by != added_by_user_id`
+   (don't notify yourself). rate_song() has no equivalent block at all — the
+   notification step was simply never written for this path. Fix: add the
+   same pattern.
+
+## Patterns observed
+
+1. Nearly every route parses/validates input,
+   calls exactly one service function, and formats the response as JSON. All
+   real logic (validation, uniqueness checks, side effects) lives in
+   services/. Exception: `users.py`'s `get_user()` queries `db.session.get()`
+   directly. Not needed though since this a single row lookup and doesn't
+	have any exploitable bugs.
+
+2. try/except ValueError is the uniform error-handling convention across every
+   route — services raise ValueError with a message, routes catch it and turn
+   it into a JSON error response with an appropriate status code (400 or 404).
+
+3. Cross-service calls happen but are minimal: notification_service.py's
+   add_to_playlist() imports from playlist_service — but note the import
+   is deferred (inside the function, not at module top), and note the
+   imported get_playlist_songs is actually unused in the function body,
+   which looks like dead/leftover code worth flagging.
+
+5. "Fetch once, reuse the object" — both add_to_playlist() and rate_song()
+   fetch Song/User once via db.session.get() and reuse those local variables
+   for both the main write and the notification text, rather than re-querying.
+
+##My Bug section thoughts and reasoning:
+1) Score resets every time it turns sunday. After sunday score = 1. Hypothesis: The flip to 12-13 triggers something or some start of the week function not resets the 
+# of what day is it out of the week but the listening streak as well.
+2) Second bug is lingering last listening notification. Only friends who are listening TODAY appear. maybe no impleented function to reset listening now at the end of the
+day?
+3)Song keeps coming up in search multiple times, Example given something seomthing anthem resulted in 3 times it pops up while anthem itself is one time. THe reason in my
+head is that the bug results in multiple copies is because of the three different words within the band it gets triggered 3 times, why specifically? I don't know.
+4) rating a song never notifies because there simply no notification button. 
+5)Everytime the playlist gets new song added into it the counter is right but the amount of songs are 1 off with the most recently added song being excempt from the list. 
+simple function that doesnt add right problaly.
+
+##Bug Fixes #2)
+Steps I'm taking to reproduce:
+1.a) Open up python shell and produce all users given by seed_data.py.
+1.b) Utilizing nova 9e70199e-45a2-489e-81d5-cf02d3d8fb51 since she has 3 friends.
+1.c)Running through powershell bug is still not exposed. It shows most recently played so bug isn't triggered. To replecate the events that occurred I will be putting in 
+a program in the python shell to create that specific bug.
+________
+from datetime import datetime, timedelta, timezone
+from models import ListeningEvent, User, Song
+
+with app.app_context():
+    darius = User.query.filter_by(username="darius").first()
+    song = Song.query.first()
+    
+    fake_event = ListeningEvent(
+        user_id=darius.id,
+        song_id=song.id,
+        listened_at=datetime.now(timezone.utc) - timedelta(hours=20)
+    )
+    db.session.add(fake_event)
+    db.session.commit()
+    print("done")
+
+_______
+
+Trigger condition: a friend's most recent listening event is more than a few hours old but less than 24 hours old (e.g., "yesterday evening" relative to "this morning")
+Root cause: feed_service.py's RECENT_THRESHOLD is set to a flat 24 hours, but the feature is meant to mean "today" / "right now" — a calendar-day check, not a rolling 24-hour window
+Confirmed via: direct code read of the threshold constant + comparing against the reported timestamps in the bug report (11pm previous night still showing at 9am next day = well within a 24h window)
+
+GET /feed/<user_id>/listening-now
+        │
+        ▼
+routes/feed.py → listening_now(user_id)
+        │
+        │  calls
+        ▼
+services/feed_service.py → get_friends_listening_now(user_id)
+        │
+        ├─ 1. looks up the user, grabs user.friends (their friend IDs)
+        │
+        ├─ 2. sets cutoff = datetime.now(utc) - RECENT_THRESHOLD
+        │        ← RECENT_THRESHOLD = timedelta(hours=24)   🔴 BUG IS HERE
+        │
+        ├─ 3. queries ListeningEvent where user_id in friend_ids
+        │        AND listened_at >= cutoff
+        │
+        ├─ 4. sorts newest-first, keeps only each friend's most recent event
+      
+        ▼
+Returns to routes/feed.py → jsonify({"feed": [...]})
+
+##Bug fix #5) Got a total count of the playlist. -> Then found a song id not included within the list of songs in the playlist. Added it into the playlist. Number rose, last
+added did not show up but number grew. Bug reproduced and shows the problem being the most recent song does not get updated when put in but the counter goes up.  
+
+POST /playlists/<playlist_id>/songs   (add a song)
+        │
+        ▼
+routes/playlists.py → add_song(playlist_id)
+        │
+        │  calls
+        ▼
+services/notification_service.py → add_to_playlist(playlist_id, song_id, added_by_user_id)
+        │
+        ├─ looks up song, adder, playlist
+        ├─ if song not in playlist.songs: playlist.songs.append(song)
+        ├─ db.session.commit()                    ← song IS correctly saved here
+        └─ notifies original sharer if applicable
+        (this function is fine — the write works)
+
+────────────────────────────────────────────────
+
+GET /playlists/<playlist_id>/songs    (read the songs back)
+        │
+        ▼
+routes/playlists.py → get_songs(playlist_id)
+        │
+        │  calls
+        ▼
+services/playlist_service.py → get_playlist_songs(playlist_id)
+        │
+        ├─ queries Song JOIN playlist_entries
+        │     WHERE playlist_id == this playlist
+        │     ORDER BY position ASC
+        │
+        ├─ songs = [...]   ← at this point, ALL songs are correctly present, in order
+        │
+        ▼
+        return [song.to_dict() for song in songs[:-1]]     🔴 BUG IS HERE
+
+##Bug fix #3)
+So printing out search results does not net us the bug. It returns Crown Heights anthem, a song that technically should print out 3 times print out only once.
+Dropping the search results to SQL raw and not ORM using this python shell script:
+from sqlalchemy import text
+
+with app.app_context():
+    result = db.session.execute(text("""
+        SELECT song.id, song.title
+        FROM song
+        LEFT OUTER JOIN song_tags ON song.id = song_tags.song_id
+        WHERE song.title LIKE '%Anthem%'
+    """))
+    for row in result:
+        print(row)
+
+This proves the bug isn't a consistent bug replicated through just normal sort but the result is determined by how the data is fetched. 
+This is provided by Claude:
+Trigger condition: searching for a song that has 2+ tags
+Root cause: search_songs() in search_service.py joins Song to song_tags without .distinct(), so the underlying SQL produces one row per matching tag (confirmed via raw SQL: 3 rows for a 3-tag song)
+Why it doesn't always visibly duplicate: when queried via .query(Song).all(), SQLAlchemy's identity map collapses same-PK rows into one Python object automatically — so the duplication is present in the SQL but gets masked before reaching the caller in this particular code path
+Fix direction: add .distinct() to the query (or select only needed columns without the join, or use a subquery for tag filtering instead of joining tags at all, since tags aren't even used to filter — only title/artist are)
+GET /songs/search?q=Anthem
+        │
+        ▼
+routes/songs.py → search()
+        │
+        │  calls
+        ▼
+services/search_service.py → search_songs(query)
+        │
+        ├─ db.session.query(Song)
+        │     .outerjoin(song_tags, Song.id == song_tags.c.song_id)   🔴 BUG STARTS HERE
+        │     .filter(title ILIKE %q% OR artist ILIKE %q%)
+        │     .all()
+        │
+        │   Raw SQL underneath: for a song with 3 tags, the join produces
+        │   3 matching rows (one per tag), since no .distinct() is applied.
+        │   ✅ Confirmed directly via raw SQL — 3 rows returned.
+        │
+        ├─ BUT: .query(Song).all() builds Song OBJECTS, not raw rows.
+        │   SQLAlchemy's identity map recognizes all 3 rows share the same
+        │   primary key (song.id) and silently collapses them into ONE
+        │   Song object.                                    🟡 MASKING HAPPENS HERE
+        │
+        ▼
+        return [song.to_dict() for song in results]
+        │
+        ▼
+Response: 1 result (bug hidden at this layer)
+
+_____
+
