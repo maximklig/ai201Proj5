@@ -26,9 +26,9 @@ def create_playlist(name: str, created_by_user_id: str, is_collaborative: bool =
         raise ValueError(f"User {created_by_user_id} not found")
 
     playlist = Playlist(
-        name=name,
-        created_by=created_by_user_id,
-        is_collaborative=is_collaborative,
+        name = name,
+        created_by = created_by_user_id,
+        is_collaborative = is_collaborative,
     )
     db.session.add(playlist)
     db.session.commit()
@@ -63,7 +63,7 @@ def get_playlist_songs(playlist_id: str) -> list[dict]:
         .all()
     )
 
-    return [song.to_dict() for song in songs[:-1]]
+    return [song.to_dict() for song in songs]
 
 
 def get_playlist(playlist_id: str) -> dict:
